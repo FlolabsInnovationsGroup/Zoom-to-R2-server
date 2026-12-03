@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from secrets import token_urlsafe
 
-from itsdangerous import BadSignature, URLSafeTimedSerializer
+from itsdangerous import BadSignature, URLSafeSerializer, URLSafeTimedSerializer
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -29,13 +29,14 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
 from . import admin_page, r2db, runctl, search
 from .access import (ACCESS, GROUPS, ReadOnlyR2, active_key, connect, init_keys_db, key_state, new_api_key, now_iso,
-                     parse_groups, read_manifest, sha256_hex)
+                     parse_groups, read_manifest, record_access, sha256_hex)
 from .config import ConfigError, load_web_config
 from .r2 import R2
 from .mcp_server import CALLER, Archive, build_mcp
 from .outputs import status_json
 
 COOKIE = "fl_session"
+WATCH_SECONDS = 12 * 3600  # each opening of a watch link gets an R2 link valid this long (a full meeting plays through)
 NEW_KEY_COOKIE = "fl_new_key"  # signed, 2 minutes, read once: carries a just-created key across the redirect
 SESSION_SECONDS = 12 * 3600
 FAIL_DELAY = 1.0  # seconds a wrong password waits before the answer
@@ -125,9 +126,17 @@ def create_app(cfg: dict | None = None) -> Starlette:
             r2db.edit(rw, "keys", lambda p: None, create=init_keys_db)
     else:
         init_keys_db(db_path)
+    # Permanent watch/download links: /v/<token>, token = signed [api key id, R2 key]. Changing anything in it
+    # breaks the signature, so a link opens exactly one file; each use re-checks that the key is still active.
+    watch_signer = URLSafeSerializer(cfg["secret_key"], salt="watch-link")
+    link_base = (cfg.get("origin") or f"http://{cfg.get('bind') or '127.0.0.1:8080'}").rstrip("/")
+
+    def make_link(key_id: str, r2_key: str, download: bool) -> str:
+        return f"{link_base}/v/{watch_signer.dumps([key_id, r2_key])}" + ("?dl=1" if download else "")
+
     archive = Archive(ReadOnlyR2(cfg["r2"]), db_path, manifest_path,
                       cfg.get("search_db_path") or search.default_path(manifest_path),
-                      log=(lambda *a: r2db.log_access(rw, *a)) if serverless else None)
+                      log=(lambda *a: r2db.log_access(rw, *a)) if serverless else None, links=make_link)
     mcp = build_mcp(archive)
     mcp.streamable_http_app()  # creates mcp.session_manager
     signer = URLSafeTimedSerializer(cfg["secret_key"], salt="admin-session")
@@ -297,6 +306,40 @@ def create_app(cfg: dict | None = None) -> Starlette:
                             secure=request.url.hostname not in LOCAL_HOSTS, path="/admin")
         return resp
 
+    def open_link(token: str, download: bool):
+        """(presigned URL, key id, R2 key) for a valid link whose API key is still active and allowed, else None."""
+        try:
+            key_id, r2_key = watch_signer.loads(token)
+        except (BadSignature, ValueError, TypeError):
+            return None
+        c = connect(db_path)
+        try:
+            row = c.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+        finally:
+            c.close()
+        if not row or key_state(row) != "active":
+            return None
+        groups = parse_groups(row["access_groups"])
+        url = archive.r2.for_groups(groups).presign(r2_key, WATCH_SECONDS, download) if groups else None
+        return (url, key_id, r2_key) if url else None
+
+    async def watch(request: Request):
+        """Public permanent link from get_recording_links: redirect to a fresh R2 link, long enough for a full meeting."""
+        download = request.query_params.get("dl") == "1"
+        got = await asyncio.to_thread(open_link, request.path_params["token"], download)
+        if not got:
+            return PlainTextResponse("This link does not work: it is not valid, or its API key was revoked.", 404)
+        url, key_id, r2_key = got
+        meeting = "/".join(r2_key.split("/")[:-1]).replace("-account/", "/", 1)
+        try:
+            if serverless:
+                await asyncio.to_thread(r2db.log_access, rw, key_id, "download" if download else "watch", meeting, "ok")
+            else:
+                await asyncio.to_thread(record_access, db_path, key_id, "download" if download else "watch", meeting, "ok")
+        except Exception:  # noqa: BLE001 - logging must not block the video
+            pass
+        return RedirectResponse(url, 302, {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
     async def health(request: Request):
         """Public: is the app up, and which commit is deployed (Vercel sets VERCEL_GIT_COMMIT_SHA)."""
         import os
@@ -370,6 +413,7 @@ def create_app(cfg: dict | None = None) -> Starlette:
         Route("/mcp/{key}", mcp_app),
         Route("/api/cron/sync", cron_sync),
         Route("/api/health", health),
+        Route("/v/{token}", watch),
     ], middleware=[Middleware(Refresh)] if serverless else [])
     app.state.archive = archive
     return app

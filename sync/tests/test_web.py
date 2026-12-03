@@ -296,18 +296,49 @@ def test_pages_join_back():
     assert "".join(pages) == body
 
 
-def test_recording_links_are_presigned_and_group_checked(client):
+def test_recording_links_are_permanent_one_file_and_group_checked(client):
     member, adm = make_key(client, ["member"]), make_key(client, ["admin"])
     out = call(client, member, "get_recording_links", {"meeting_key": KEYS["design"], "kind": "audio"})[0]
-    url = re.search(r"https?://\S+", out).group(0)
-    assert "X-Amz-Signature" in url and "_audio.m4a" in out and ".mp4" not in out
-    assert requests.get(url, timeout=10).content == b"audio-bytes"
-    everything = call(client, adm, "get_recording_links", {"meeting_key": KEYS["design"]})[0]
-    assert everything.count("X-Amz-Signature") == 5
+    assert "do not expire" in out and "_audio.m4a" in out and ".mp4" not in out
+    watch, dl = re.findall(r"https?://\S+/v/\S+", out)
+    assert "X-Amz" not in out  # no R2 link (and no expiry) in what the AI gets
+    path = lambda u: u.split("://", 1)[1].split("/", 1)[1]  # noqa: E731
+    r = client.get("/" + path(watch), follow_redirects=False)
+    assert r.status_code == 302 and "X-Amz-Signature" in r.headers["location"]
+    assert requests.get(r.headers["location"], timeout=10).content == b"audio-bytes"
+    r = client.get("/" + path(dl), follow_redirects=False)
+    assert "attachment" in requests.utils.unquote(r.headers["location"])
+    # tampering: another file or meeting under the same token never opens
+    token = path(watch).split("/", 1)[1]
+    assert client.get(f"/v/{token[:-2]}xx", follow_redirects=False).status_code == 404
+    assert client.get("/v/" + token.replace("a", "b", 1), follow_redirects=False).status_code == 404
     hidden = call(client, member, "get_recording_links", {"meeting_key": KEYS["operations"]})
-    assert hidden[1] and "X-Amz" not in hidden[0]
+    assert hidden[1] and "/v/" not in hidden[0]
+    everything = call(client, adm, "get_recording_links", {"meeting_key": KEYS["design"]})[0]
+    assert everything.count("/v/") >= 2
     ro = web.ReadOnlyR2(load_web_config()["r2"]).for_groups(["member"])
     assert ro.presign(naming.r2_folder(KEYS["operations"]) + "x.m4a") is None
+
+
+def test_watch_links_stop_working_when_the_key_is_revoked(client):
+    login(client)
+    key = make_key(client, ["admin"])
+    out = call(client, key, "get_recording_links", {"meeting_key": KEYS["design"], "kind": "audio"})[0]
+    link = "/" + re.findall(r"https?://\S+/v/\S+", out)[0].split("://", 1)[1].split("/", 1)[1]
+    assert client.get(link, follow_redirects=False).status_code == 302
+    db = sqlite3.connect(client.db)
+    db.execute("UPDATE api_keys SET revoked_at = '2026-12-01T00:00:00Z' WHERE key_hash = ?", (sha256_hex(key),))
+    db.commit()
+    db.close()
+    assert client.get(link, follow_redirects=False).status_code == 404
+
+
+def test_a_watch_link_from_a_member_key_cannot_open_other_meetings(client):
+    from itsdangerous import URLSafeSerializer
+    key = make_key(client, ["member"])
+    kid = sqlite3.connect(client.db).execute("SELECT id FROM api_keys WHERE key_hash = ?", (sha256_hex(key),)).fetchone()[0]
+    forged = URLSafeSerializer("wrong-secret", salt="watch-link").dumps([kid, naming.r2_folder(KEYS["operations"]) + "x.m4a"])
+    assert client.get(f"/v/{forged}", follow_redirects=False).status_code == 404
 
 
 def test_search_and_fetch(client):

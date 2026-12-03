@@ -91,10 +91,12 @@ def meeting_line(m: dict) -> str:
 class Archive:
     """R2 (read-only) + keys DB + the local manifest (30 s cache) + search.sqlite."""
 
-    def __init__(self, r2, db_path: str, manifest_path: str, search_db_path: str, ttl: float = LIST_TTL, log=None):
+    def __init__(self, r2, db_path: str, manifest_path: str, search_db_path: str, ttl: float = LIST_TTL, log=None,
+                 links=None):
         self.r2, self.db_path, self.manifest_path, self.search_db_path, self.ttl = \
             r2, db_path, manifest_path, search_db_path, ttl
         self.log = log  # serverless: log(key_id, tool, meeting_key, result) to R2 instead of the keys DB
+        self.links = links  # links(key_id, r2_key, download) -> permanent /v/ link (web app), or None
         self._cache: tuple[float, list[dict]] | None = None
 
     def all_meetings(self) -> list[dict]:
@@ -335,12 +337,22 @@ def get_recording_links(ar, r, groups, a) -> Outcome:
     if not m:
         return not_found(key)
     files = [f for f in m["files"] if kind == "all" or f["file_type"].upper() in KINDS.get(kind, ())]
-    links = [(f, r.presign(r2_folder(key) + f["name"], LINK_SECONDS)) for f in files]
-    links = [(f, u) for f, u in links if u]
-    if not links:
+    files = [f for f in files if r.head(r2_folder(key) + f["name"])]
+    if not files:
         return Outcome(f'No {kind} files for meeting "{key}".', "ok", key)
+    caller = CALLER.get()
+    if ar.links and caller:  # permanent links, tied to this API key: they stop working when the key is revoked
+        lines = []
+        for f in files:
+            k = r2_folder(key) + f["name"]
+            watch = "Watch" if f["file_type"].upper() in ("MP4", "M4A") else "Open"
+            lines.append(f"{f['name']} | {mb(f['r2_size'])}\n{watch}: {ar.links(caller[0], k, False)}\n"
+                         f"Download: {ar.links(caller[0], k, True)}")
+        return Outcome("Links that do not expire (each opens only this file; they stop working if this API key is "
+                       "revoked). Videos play in the browser:\n" + "\n".join(lines), "ok", key)
+    links = [(f, r.presign(r2_folder(key) + f["name"], LINK_SECONDS)) for f in files]
     return Outcome("Download links, valid for 15 minutes:\n"
-                   + "\n".join(f"{f['name']} | {mb(f['r2_size'])}\n{u}" for f, u in links), "ok", key)
+                   + "\n".join(f"{f['name']} | {mb(f['r2_size'])}\n{u}" for f, u in links if u), "ok", key)
 
 
 def search(ar, r, groups, a) -> Outcome:
@@ -460,7 +472,8 @@ def build_mcp(ar: Archive) -> FastMCP:
             "meeting_key": meeting_key, "cursor": cursor, "start": start, "end": end}, meeting_key)
 
     @mcp.tool(name="get_recording_links", annotations=ro, description=(
-        "Presigned download links (valid 15 minutes) for a meeting's files. kind: video, audio, transcript or all."))
+        "Links to watch (in the browser) and download a meeting's files: video, audio, transcript or all. The links "
+        "do not expire; give them to the user as clickable links."))
     async def get_recording_links_tool(meeting_key: Key, kind: Kind = None):
         return await call("get_recording_links", get_recording_links, {"meeting_key": meeting_key, "kind": kind},
                           meeting_key)

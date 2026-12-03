@@ -80,12 +80,16 @@ class ReadOnlyR2:
     def head(self, key: str) -> bool:
         return self._allow(key) and self._r2.head(key) is not None
 
-    def presign(self, key: str, seconds: int = 3600) -> str | None:
-        """Presigned GET link for an allowed key, else None."""
+    def presign(self, key: str, seconds: int = 3600, download: bool = False) -> str | None:
+        """Presigned GET link for an allowed key, else None. download=True makes browsers save the file instead of
+        playing it."""
         if not self._allow(key):
             return None
-        return self._r2.s3.generate_presigned_url("get_object", Params={"Bucket": self._r2.bucket, "Key": key},
-                                                  ExpiresIn=seconds)
+        params = {"Bucket": self._r2.bucket, "Key": key}
+        if download:
+            name = re.sub(r'[^A-Za-z0-9._-]', "_", key.rsplit("/", 1)[-1])
+            params["ResponseContentDisposition"] = f'attachment; filename="{name}"'
+        return self._r2.s3.generate_presigned_url("get_object", Params=params, ExpiresIn=seconds)
 
     def list(self, prefix: str) -> list[str]:
         return [k for k in self._r2.list(prefix) if self._allow(k)] if self._allow(prefix + "x") else []
