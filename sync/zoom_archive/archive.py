@@ -43,6 +43,11 @@ class Ctx:
         self.phase = "listing"             # listing -> copying -> finishing (shown live on the admin page)
         self.live: dict[str, dict] = {}    # files being copied right now: {fid: {topic, type, done, size}}
         self.copy_started: float | None = None
+        self.listed: set[str] = set()      # meetings Zoom listed in this run
+        self.listed_from = None
+        self.listing_complete = False
+        self.trash_now: set[str] = set()   # meetings in Zoom's Trash right now (recoverable there)
+        self.trash_failed = False
 
 
 # --- users and listing -------------------------------------------------------------------------
@@ -361,6 +366,7 @@ def list_all(ctx: Ctx, frm: date, to: date, users, meeting_id, limit) -> tuple[l
     """Scan: list every month for every user and upsert all ready files as pending.
     Returns ([(meeting start, manifest row, zoom file)], number of meetings)."""
     seen, tasks, count = set(), [], 0
+    ctx.listed, ctx.listed_from, ctx.listing_complete = seen, frm, False
     for a, b in months(frm, to):
         for uid, email in users:
             if ctx.stop.is_set() or (limit and count >= limit):
@@ -375,7 +381,26 @@ def list_all(ctx: Ctx, frm: date, to: date, users, meeting_id, limit) -> tuple[l
                 if planned is not None:
                     count += 1
                     tasks += [(row["start_time_utc"], row, f) for row, f in planned]
+    ctx.listing_complete = not (meeting_id or limit)
     return tasks, count
+
+
+def mark_deleted_in_zoom(ctx: Ctx) -> int:
+    """After a complete listing: files still waiting whose meeting Zoom no longer lists (deleted in Zoom, and not in
+    its Trash, from which it could still be recovered) can never be copied. Marked "not copied" with the reason,
+    so they stop showing as waiting. Returns how many meetings."""
+    if not ctx.listing_complete or ctx.trash_failed or ctx.stop.is_set():
+        return 0
+    since = ctx.listed_from.isoformat()
+    gone = [r["meeting_uuid"] for r in ctx.db.q(
+        "SELECT DISTINCT meeting_uuid FROM files WHERE status = 'pending' AND start_time_utc >= ?", (since,))
+        if r["meeting_uuid"] not in ctx.listed and r["meeting_uuid"] not in ctx.trash_now]
+    for uuid in gone:
+        ctx.db.x("UPDATE files SET status = 'skipped', last_error = 'Zoom no longer has this meeting (deleted in Zoom)' "
+                 "WHERE meeting_uuid = ? AND status = 'pending'", (uuid,))
+    if gone:
+        log.warning("%d meetings were deleted in Zoom before they could be copied: marked not copied", len(gone))
+    return len(gone)
 
 
 def download(ctx: Ctx, tasks: list, workers: int) -> None:
@@ -405,11 +430,13 @@ def run_archive(ctx: Ctx, frm: date, to: date, user=None, meeting_id=None, limit
             for uid, email in users:  # Trash inventory (Trash items cannot be downloaded)
                 try:
                     for t in ctx.zoom.trash(uid):
+                        ctx.trash_now.add(t["uuid"])
                         files = t.get("recording_files") or [{}]
                         ctx.db.record_trash({**t, "host_email": t.get("host_email") or email,
                                              "deleted_time": t.get("deleted_time") or files[0].get("deleted_time")},
                                             now())
                 except ZoomError as e:
+                    ctx.trash_failed = True  # unknown Trash: nothing is marked deleted in this run
                     log.warning("could not list Trash for %s: %s", email, redact(e))
             ctx.trash = {r["meeting_uuid"] for r in ctx.db.q("SELECT meeting_uuid FROM trash_items")}
             tasks, ctx.n["meetings"] = list_all(ctx, frm, to, users, meeting_id, limit)

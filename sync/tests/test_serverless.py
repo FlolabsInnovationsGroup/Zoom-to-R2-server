@@ -254,3 +254,28 @@ def test_a_sync_that_cannot_start_reports_why(cloud_env, monkeypatch):
     monkeypatch.delenv("ZOOM_CLIENT_SECRET")
     got = cloud.run_sync("admin")
     assert got["ok"] is False and "ZOOM_CLIENT_SECRET" in got["error"]
+
+
+def test_meetings_deleted_in_zoom_stop_waiting_but_trash_ones_keep_waiting(cloud_env, fake_zoom, tmp_path):
+    import sqlite3
+    m = three_users(fake_zoom)
+    assert cloud.run_sync("cron")["ok"]
+    r2 = R2(load_config())
+    # two meetings whose files never got copied: one later deleted in Zoom for good, one moved to Zoom's Trash
+    gone_uuid, trash_uuid = m["frontend"]["uuid"], m["design"]["uuid"]
+    path = r2db.pull(r2, "manifest", fresh=True)
+    c = sqlite3.connect(path)
+    c.execute("UPDATE files SET status = 'pending' WHERE meeting_uuid IN (?, ?)", (gone_uuid, trash_uuid))
+    c.commit()
+    c.close()
+    r2db.push(r2, "manifest")
+    del fake_zoom.meetings[gone_uuid]
+    fake_zoom.meetings[trash_uuid]["_trash"] = True
+    got = cloud.run_sync("cron")
+    assert got["ok"] and got["deleted_in_zoom"] == 1, got
+    rows = r2_sqlite(cloud_env["bucket"], "_system/manifest.sqlite", tmp_path,
+                     "SELECT meeting_uuid, status, last_error FROM files WHERE meeting_uuid IN ('%s', '%s')" % (gone_uuid, trash_uuid))
+    gone = [r for r in rows if r[0] == gone_uuid]
+    kept = [r for r in rows if r[0] == trash_uuid]
+    assert gone and all(r[1] == "skipped" and "deleted in Zoom" in r[2] for r in gone)
+    assert kept and all(r[1] == "pending" for r in kept)  # still recoverable from Zoom's Trash

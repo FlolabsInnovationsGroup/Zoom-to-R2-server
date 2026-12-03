@@ -95,6 +95,7 @@ def run_sync(who: str) -> dict:
         saver.start()
         try:
             code = archive.run_archive(ctx, frm, to, workers=max(1, min(cfg.concurrency, 8)))
+            deleted = archive.mark_deleted_in_zoom(ctx)
         finally:
             done.set()
             saver.join(30)
@@ -106,7 +107,7 @@ def run_sync(who: str) -> dict:
             r2db.push(r2, "search")
         summary.update(ok=code in (0, 1), files=ctx.n["done"], failed=ctx.n["failed"], skipped=ctx.n["skipped"],
                        gone=ctx.n["gone"], bytes=ctx.n["bytes"], meetings=ctx.n["meetings"], left=left,
-                       reopened=reopened)
+                       reopened=reopened, deleted_in_zoom=deleted)
     except Exception as e:  # noqa: BLE001 - reported on the admin page, never a token
         log.error("sync failed: %s", redact(f"{type(e).__name__}: {e}"))
         summary.update(ok=False, error=redact(f"{type(e).__name__}: {e}"))
