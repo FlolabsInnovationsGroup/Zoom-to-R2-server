@@ -6,7 +6,7 @@ from pathlib import Path
 
 import jsonschema
 
-from conftest import (BUDDY, CONTRACTS, JOHN, PM, get_json, get_text, list_keys, load_schema, manifest_query,
+from conftest import (BUDDY, CONTRACTS, JOHN, PM, admin_s3, get_json, get_text, list_keys, load_schema, manifest_query,
                       manifest_rows, recording_keys, three_users)
 from zoom_archive import naming, outputs, runctl, search
 
@@ -282,3 +282,40 @@ def test_a_file_zoom_no_longer_has_is_not_a_failure(env, fake_zoom, bucket, run_
     assert row["status"] == "skipped" and "no longer has" in row["last_error"]
     code, out = run_cli("--mode", "backfill")  # and never retried
     assert sum(str(video["id"]) in r["path"] for r in fake_zoom.requests_to("/rec/download")) <= 2 * 2
+
+
+def test_a_transcript_still_being_processed_never_skips_the_meeting(env, fake_zoom, bucket, run_cli, monkeypatch):
+    """Zoom lists the transcript as completed while its content is still empty: the meeting must still be copied,
+    and no word count is saved (it is counted properly on a later run)."""
+    m = three_users(fake_zoom)
+    monkeypatch.setenv("MIN_TRANSCRIPT_WORDS", "10")
+    t = next(f for f in m["frontend"]["recording_files"] if f["file_type"] == "TRANSCRIPT")
+    fake_zoom._content[t["id"]] = b"WEBVTT\n\n"  # Zoom says thousands of bytes, serves an empty transcript
+    run_cli("--mode", "backfill")
+    rows = [r for r in manifest_rows(env["MANIFEST_PATH"]) if r["topic"] == "Weekly FrontEnd"]
+    assert rows and not any(r["status"] == "skipped" for r in rows), {r["status"] for r in rows}
+    import sqlite3
+    c = sqlite3.connect(env["MANIFEST_PATH"])
+    assert c.execute("SELECT COUNT(*) FROM meeting_words WHERE meeting_uuid = ?", (rows[0]["meeting_uuid"],)).fetchone()[0] == 0
+
+
+def test_meetings_wrongly_skipped_as_0_words_are_repaired(env, fake_zoom, bucket, run_cli, monkeypatch):
+    import sqlite3
+    from zoom_archive import archive
+    monkeypatch.setattr(archive, "REAL_TRANSCRIPT_BYTES", 100)  # the test transcript is 568 bytes
+    m = three_users(fake_zoom)
+    monkeypatch.setenv("MIN_TRANSCRIPT_WORDS", "10")
+    assert run_cli("--mode", "backfill")[0] == 0
+    uuid = next(r["meeting_uuid"] for r in manifest_rows(env["MANIFEST_PATH"]) if r["topic"] == "Weekly FrontEnd")
+    keys = [r["r2_key"] for r in manifest_rows(env["MANIFEST_PATH"]) if r["meeting_uuid"] == uuid]
+    c = sqlite3.connect(env["MANIFEST_PATH"])  # the bad state from before the fix
+    c.execute("UPDATE files SET status = 'skipped', last_error = 'transcript has 0 words (under 10)' WHERE meeting_uuid = ?", (uuid,))
+    c.execute("INSERT OR REPLACE INTO meeting_words (meeting_uuid, words, counted_at) VALUES (?, 0, 'x')", (uuid,))
+    c.commit()
+    c.close()
+    for k in keys:  # as if never copied
+        admin_s3().delete_object(Bucket=bucket, Key=k)
+    assert run_cli("--mode", "sync", "--from", "2026-06-01")[0] == 0
+    rows = [r for r in manifest_rows(env["MANIFEST_PATH"]) if r["meeting_uuid"] == uuid]
+    assert rows and all(r["status"] == "verified" for r in rows), {r["status"] for r in rows}
+    assert set(keys) <= set(recording_keys(bucket)) | {k for k in keys if k.endswith("meeting.json")}

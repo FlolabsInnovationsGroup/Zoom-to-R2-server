@@ -98,6 +98,8 @@ def main(argv=None) -> int:
             print("Another run is in progress")
             return 3
         db = Manifest.snapshot(cfg.manifest_path) if dry or args.mode == "check" else Manifest(cfg.manifest_path)
+        if args.mode in ("sync", "backfill") and not dry:
+            archive.reopen_bad_word_skips(db)
         if args.mode == "sync" and not args.frm:  # also re-list meetings with unfinished files, however old
             old = db.q("SELECT MIN(start_time_utc) AS t FROM files WHERE status != 'verified'")[0]["t"]
             if old:

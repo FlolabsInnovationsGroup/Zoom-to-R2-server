@@ -102,25 +102,57 @@ def count_words(vtt: str) -> int:
     return len(re.findall(r"\w+", text))
 
 
+REAL_TRANSCRIPT_BYTES = 1000  # a transcript file this big always has words: reading 0 from it means a bad read
+
+
 def transcript_words(ctx: Ctx, uuid: str, ready: list[dict]) -> int | None:
     """Words in the meeting's transcript(s), counted once and cached in meeting_words. 0 = no transcript.
-    None = the transcript could not be read now (the meeting is then copied, never skipped on a guess)."""
+    None = the transcript could not be read properly now (the meeting is then copied, never skipped on a guess).
+    Zoom can list a transcript as completed while its content is still being written: a read that is empty, not a
+    WebVTT file, shorter than Zoom says, or 0 words from a file over REAL_TRANSCRIPT_BYTES is never trusted or cached."""
+    transcripts = [f for f in ready if (f.get("file_type") or "").upper() == "TRANSCRIPT"]
     got = ctx.db.q("SELECT words FROM meeting_words WHERE meeting_uuid = ?", (uuid,))
-    if got:
+    if got and not (got[0]["words"] == 0 and any(int(f.get("file_size") or 0) > REAL_TRANSCRIPT_BYTES
+                                                  for f in transcripts)):
         return got[0]["words"]
     words = 0
-    for f in ready:
-        if (f.get("file_type") or "").upper() == "TRANSCRIPT":
-            row = {"meeting_uuid": uuid, "zoom_file_id": str(f["id"])}
-            try:
-                r = open_download(ctx, row, f)  # refreshes an expired link once
-                words += count_words(r.content.decode("utf-8", "replace"))
-            except (ZoomError, StopIteration, KeyError) as e:
-                log.warning("could not read the transcript of meeting %s to count words: %s", uuid, redact(e))
-                return None
+    for f in transcripts:
+        row = {"meeting_uuid": uuid, "zoom_file_id": str(f["id"])}
+        try:
+            r = open_download(ctx, row, f)  # refreshes an expired link once
+            body = r.content
+        except (ZoomError, StopIteration, KeyError) as e:
+            log.warning("could not read the transcript of meeting %s to count words: %s", uuid, redact(e))
+            return None
+        size = int(f.get("file_size") or 0)
+        text = body.decode("utf-8", "replace")
+        n = count_words(text)
+        if (not text.lstrip("\ufeff").startswith("WEBVTT") or (size and len(body) < size)
+                or (n == 0 and max(size, len(body)) > REAL_TRANSCRIPT_BYTES)):
+            log.warning("transcript of meeting %s is not readable yet (%d of %d bytes, %d words): copying the "
+                        "meeting, word count not saved", uuid, len(body), size, n)
+            return None
+        words += n
     ctx.db.x("INSERT OR REPLACE INTO meeting_words (meeting_uuid, words, counted_at) VALUES (?,?,?)",
              (uuid, words, now()))
     return words
+
+
+def reopen_bad_word_skips(db) -> int:
+    """Meetings skipped as "transcript has 0 words" although their transcript file is real (over
+    REAL_TRANSCRIPT_BYTES): a bad read, saved before reads were checked. Back to pending with the saved count
+    dropped, so this run lists them again, counts properly and copies them. Returns how many meetings."""
+    bad = [r["meeting_uuid"] for r in db.q(
+        "SELECT meeting_uuid FROM files WHERE status = 'skipped' AND last_error LIKE 'transcript has 0 words%' "
+        "GROUP BY meeting_uuid HAVING MAX(CASE WHEN file_type = 'TRANSCRIPT' THEN zoom_size ELSE 0 END) > ?",
+        (REAL_TRANSCRIPT_BYTES,))]
+    for uuid in bad:
+        db.x("DELETE FROM meeting_words WHERE meeting_uuid = ?", (uuid,))
+        db.x("UPDATE files SET status = 'pending', last_error = NULL WHERE meeting_uuid = ? AND status = 'skipped'",
+             (uuid,))
+    if bad:
+        log.warning("reopened %d meetings wrongly skipped as 0-word transcripts", len(bad))
+    return len(bad)
 
 
 def plan_meeting(ctx: Ctx, m: dict, user_email: str) -> list[tuple[dict, dict]] | None:

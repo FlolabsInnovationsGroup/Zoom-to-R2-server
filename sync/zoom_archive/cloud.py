@@ -63,6 +63,7 @@ def run_sync(who: str) -> dict:
         r2db.pull(r2, "manifest", fresh=True)
         r2db.pull(r2, "search", fresh=True)
         db = Manifest(cfg.manifest_path)
+        reopened = archive.reopen_bad_word_skips(db)
         to = datetime.now(timezone.utc).date()
         frm = to - timedelta(days=LOOKBACK_DAYS)
         old = db.q("SELECT MIN(start_time_utc) AS t FROM files WHERE status NOT IN ('verified', 'skipped')")[0]["t"]
@@ -101,7 +102,8 @@ def run_sync(who: str) -> dict:
         if ctx.changed and os.path.isfile(cfg.search_db_path):
             r2db.push(r2, "search")
         summary.update(ok=code in (0, 1), files=ctx.n["done"], failed=ctx.n["failed"], skipped=ctx.n["skipped"],
-                       gone=ctx.n["gone"], bytes=ctx.n["bytes"], meetings=ctx.n["meetings"], left=left)
+                       gone=ctx.n["gone"], bytes=ctx.n["bytes"], meetings=ctx.n["meetings"], left=left,
+                       reopened=reopened)
     except Exception as e:  # noqa: BLE001 - reported on the admin page, never a token
         log.error("sync failed: %s", redact(f"{type(e).__name__}: {e}"))
         summary.update(ok=False, error=redact(f"{type(e).__name__}: {e}"))
