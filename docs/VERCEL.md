@@ -54,7 +54,8 @@ It never overwrites anything already in R2.
 
 Optional:
 - `ADMIN_ORIGIN`: your custom domain, e.g. `https://meetings.flolabs.com`. Vercel's own addresses work without it.
-- `MIN_TRANSCRIPT_WORDS`: default `300`. Meetings with a shorter transcript are not copied.
+- `MIN_TRANSCRIPT_WORDS`: default `0` (off): every meeting is copied, with or without a transcript. Set a number
+  to skip meetings whose transcript is shorter.
 - `SYNC_DEADLINE_SECONDS`: default `480`. After this, a run starts no new files and the rest waits for the next run.
 - `R2_READ_ACCESS_KEY_ID` / `R2_READ_SECRET_ACCESS_KEY`: a read-only R2 token for the MCP's download links.
 

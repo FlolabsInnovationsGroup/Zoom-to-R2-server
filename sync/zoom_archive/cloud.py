@@ -18,7 +18,8 @@ from .r2 import R2
 from .zoom import Zoom, redact
 
 log = logging.getLogger("zoom_archive")
-LOOKBACK_DAYS = 7
+LOOKBACK_DAYS = 7  # every check re-lists the last week: a transcript Zoom adds later is copied then
+RETRY_DAYS = 7     # a file that keeps failing (e.g. a transcript Zoom still serves incomplete) is retried for a week
 SAVE_EVERY = 60     # seconds between saves of the copy progress file to R2 during a run
 PROGRESS_EVERY = 5  # seconds between live-progress updates (and lock renewals) for the admin page
 
@@ -66,8 +67,10 @@ def run_sync(who: str) -> dict:
         reopened = archive.reopen_bad_word_skips(db)
         to = datetime.now(timezone.utc).date()
         frm = to - timedelta(days=LOOKBACK_DAYS)
-        old = db.q("SELECT MIN(start_time_utc) AS t FROM files WHERE status NOT IN ('verified', 'skipped')")[0]["t"]
-        if old:  # also re-list meetings with unfinished files, however old
+        week_ago = (to - timedelta(days=RETRY_DAYS)).isoformat()
+        old = db.q("SELECT MIN(start_time_utc) AS t FROM files WHERE status = 'pending' "
+                   "OR (status = 'failed' AND start_time_utc >= ?)", (week_ago,))[0]["t"]
+        if old:  # also re-list meetings with files still to copy (and failures from the last week)
             frm = min(frm, date.fromisoformat(old[:10]))
         ctx = archive.Ctx(cfg, Zoom(cfg), r2, db, load_teams(cfg.teams_yaml),
                           load_accounts(CONTRACTS / "access_groups.json"), "sync")

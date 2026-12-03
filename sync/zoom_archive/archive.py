@@ -91,10 +91,11 @@ SIZE_UNRELIABLE = {"SUMMARY"}  # Zoom's file_size for AI summaries is often wron
 
 
 def min_words() -> int:
+    """MIN_TRANSCRIPT_WORDS: skip meetings with a shorter transcript. Default 0 = off: every meeting is copied."""
     try:
-        return max(int(os.environ.get("MIN_TRANSCRIPT_WORDS", "300")), 0)
+        return max(int(os.environ.get("MIN_TRANSCRIPT_WORDS", "0") or 0), 0)
     except ValueError:
-        return 300
+        return 0
 
 
 def count_words(vtt: str) -> int:
@@ -142,16 +143,20 @@ def reopen_bad_word_skips(db) -> int:
     """Meetings skipped as "transcript has 0 words" although their transcript file is real (over
     REAL_TRANSCRIPT_BYTES): a bad read, saved before reads were checked. Back to pending with the saved count
     dropped, so this run lists them again, counts properly and copies them. Returns how many meetings."""
-    bad = [r["meeting_uuid"] for r in db.q(
-        "SELECT meeting_uuid FROM files WHERE status = 'skipped' AND last_error LIKE 'transcript has 0 words%' "
-        "GROUP BY meeting_uuid HAVING MAX(CASE WHEN file_type = 'TRANSCRIPT' THEN zoom_size ELSE 0 END) > ?",
-        (REAL_TRANSCRIPT_BYTES,))]
+    if not min_words():  # the length check is off: every meeting skipped for its transcript is copied after all
+        bad = [r["meeting_uuid"] for r in db.q(
+            "SELECT DISTINCT meeting_uuid FROM files WHERE status = 'skipped' AND last_error LIKE 'transcript has %'")]
+    else:
+        bad = [r["meeting_uuid"] for r in db.q(
+            "SELECT meeting_uuid FROM files WHERE status = 'skipped' AND last_error LIKE 'transcript has 0 words%' "
+            "GROUP BY meeting_uuid HAVING MAX(CASE WHEN file_type = 'TRANSCRIPT' THEN zoom_size ELSE 0 END) > ?",
+            (REAL_TRANSCRIPT_BYTES,))]
     for uuid in bad:
         db.x("DELETE FROM meeting_words WHERE meeting_uuid = ?", (uuid,))
         db.x("UPDATE files SET status = 'pending', last_error = NULL WHERE meeting_uuid = ? AND status = 'skipped'",
              (uuid,))
     if bad:
-        log.warning("reopened %d meetings wrongly skipped as 0-word transcripts", len(bad))
+        log.warning("reopened %d meetings skipped for their transcript, to copy them", len(bad))
     return len(bad)
 
 
@@ -164,8 +169,8 @@ def plan_meeting(ctx: Ctx, m: dict, user_email: str) -> list[tuple[dict, dict]] 
     if not ready:
         return None
     has_transcript = any((f.get("file_type") or "").upper() == "TRANSCRIPT" for f in ready)
-    if not_ready and not has_transcript:
-        return None  # the transcript may still be processing in Zoom: decide on a later run
+    if not_ready and not has_transcript and min_words():
+        return None  # deciding on transcript length: wait until Zoom has finished the transcript
     uuid, host = m["uuid"], m.get("host_email") or user_email
     old = ctx.db.q("SELECT * FROM files WHERE meeting_uuid = ?", (uuid,))
     done = {r["zoom_file_id"]: r for r in old if r["status"] == "verified"}

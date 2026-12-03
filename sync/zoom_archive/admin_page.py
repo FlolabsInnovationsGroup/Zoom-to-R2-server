@@ -296,9 +296,8 @@ def render_login(nonce: str, error: str = "") -> str:
 
 def _skipped(t: dict) -> str:
     n = t.get("skipped_meetings") or 0
-    return (f'<p class="hint">Not copied: {num(n)} meetings whose transcript has under 300 words or no transcript, '
-            f'or that Zoom no longer has ({gb(t.get("skipped_bytes"))}). '
-            f'<a href="/admin/recordings?status=skipped">See them</a></p>') if n else ""
+    return (f'<p class="hint">Not copied: {num(n)} meetings ({gb(t.get("skipped_bytes"))}), for example files Zoom '
+            f'no longer has. <a href="/admin/recordings?status=skipped">See them and why</a></p>') if n else ""
 
 
 def duration(seconds: float) -> str:

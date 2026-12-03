@@ -319,3 +319,28 @@ def test_meetings_wrongly_skipped_as_0_words_are_repaired(env, fake_zoom, bucket
     rows = [r for r in manifest_rows(env["MANIFEST_PATH"]) if r["meeting_uuid"] == uuid]
     assert rows and all(r["status"] == "verified" for r in rows), {r["status"] for r in rows}
     assert set(keys) <= set(recording_keys(bucket)) | {k for k in keys if k.endswith("meeting.json")}
+
+
+def test_with_the_check_off_meetings_skipped_for_their_transcript_are_copied(env, fake_zoom, bucket, run_cli, monkeypatch):
+    import sqlite3
+    three_users(fake_zoom)
+    monkeypatch.setenv("MIN_TRANSCRIPT_WORDS", "100000")  # everything counts as short
+    assert run_cli("--mode", "backfill")[0] == 0
+    assert all(r["status"] == "skipped" for r in manifest_rows(env["MANIFEST_PATH"]))
+    monkeypatch.delenv("MIN_TRANSCRIPT_WORDS")  # the default: check off
+    assert run_cli("--mode", "sync", "--from", "2026-06-01")[0] == 0
+    rows = manifest_rows(env["MANIFEST_PATH"])
+    assert rows and all(r["status"] == "verified" for r in rows), {r["status"] for r in rows}
+
+
+def test_ready_files_are_copied_while_zoom_still_processes_the_rest(env, fake_zoom, bucket, run_cli, monkeypatch):
+    m = three_users(fake_zoom)
+    files = m["design"]["recording_files"]
+    t = next(f for f in files if f["file_type"] == "TRANSCRIPT")
+    files.remove(t)  # no transcript yet
+    other = next(f for f in files if f["file_type"] == "CHAT")
+    other["status"] = "processing"
+    assert run_cli("--mode", "backfill")[0] == 0
+    rows = [r for r in manifest_rows(env["MANIFEST_PATH"]) if r["topic"] == "Design Team"]
+    assert rows and all(r["status"] == "verified" for r in rows)  # what was ready is in R2 already
+    assert str(other["id"]) not in {r["zoom_file_id"] for r in rows}  # still processing: comes on a later run
