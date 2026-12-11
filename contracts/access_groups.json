@@ -32,6 +32,22 @@
         }
       ]
     },
+    "restricted": {
+      "label": "Restricted",
+      "description": "PM account's restricted meetings only: operations, project management, ethics & legal, HR and 1:1. Nothing from Buddy's or John's accounts",
+      "allow": [
+        {
+          "account": "pm",
+          "teams": [
+            "operations",
+            "project-management",
+            "ethics-legal",
+            "hr",
+            "one-on-one"
+          ]
+        }
+      ]
+    },
     "buddy": {
       "label": "Buddy",
       "description": "All zoom.buddy account meetings",

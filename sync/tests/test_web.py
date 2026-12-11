@@ -646,3 +646,38 @@ def test_double_start_launches_one_child(tmp_path, monkeypatch):
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert len(launched) == 1 and results.count(True) == 1
+
+
+def test_restricted_group_opens_pm_restricted_meetings_only(client):
+    """Restricted = the PM account's sensitive meetings, never Buddy's or John's, and not the normal PM teams."""
+    from zoom_archive.access import ACCESS, can_read
+    restricted = ["operations", "project-management", "ethics-legal", "hr", "one-on-one"]
+    for team in restricted:
+        assert can_read(["restricted"], "pm", team) and not can_read(["member"], "pm", team)
+        assert not can_read(["restricted"], "buddy", team) and not can_read(["restricted"], "john", team)
+    for team in ACCESS["groups"]["member"]["allow"][0]["teams"] + ["misc", "a-new-team"]:
+        assert not can_read(["restricted"], "pm", team)
+
+    key = make_key(client, ["restricted"])
+    order = ("design", "frontend", "operations", "buddy", "humanoid", "hr")  # "hr" here is John's account
+    assert [can_get(client, key, KEYS[k]) for k in order] == [False, False, True, False, False, False]
+    listing = call(client, key, "list_meetings", {})[0]
+    assert KEYS["operations"] in listing and not any(KEYS[k] in listing for k in order if k != "operations")
+    found = json.loads(call(client, key, "search", {"query": "design"})[0])["results"]
+    assert KEYS["design"] not in [r["id"] for r in found]
+    for k in ("design", "buddy", "hr"):  # no video links either
+        out, err = call(client, key, "get_recording_links", {"meeting_key": KEYS[k]})
+        assert err and "/v/" not in out
+    both = make_key(client, ["member", "restricted"])  # the switches combine: all of PM, still not Buddy or John
+    assert [can_get(client, both, KEYS[k]) for k in order] == [True, True, True, False, False, False]
+
+
+def test_restricted_switch_is_on_the_admin_page_and_saves(client):
+    login(client)
+    assert 'name="groups" value="restricted"' in client.get("/admin").text
+    admin_post(client, {"action": "create", "name": "Restricted only", "groups": ["restricted"]})
+    db = sqlite3.connect(client.db)
+    kid, groups = db.execute("SELECT id, access_groups FROM api_keys WHERE name = 'Restricted only'").fetchone()
+    assert json.loads(groups) == ["restricted"]
+    admin_post(client, {"action": "groups", "id": kid, "groups": ["member", "restricted"]})
+    assert json.loads(db.execute("SELECT access_groups FROM api_keys WHERE id = ?", (kid,)).fetchone()[0]) == ["member", "restricted"]
