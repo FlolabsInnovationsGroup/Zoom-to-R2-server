@@ -110,6 +110,20 @@ def load_teams(path) -> tuple[str, list]:
     return data["default_team"], rules
 
 
+def load_renames(path) -> list[tuple]:
+    """teams.yaml topic_renames: [(compiled pattern, new text)], applied to every Zoom topic before use."""
+    with open(path, encoding="utf-8") as fh:
+        data = yaml.safe_load(fh) or {}
+    return [(re.compile(r["from"], re.I), r["to"]) for r in data.get("topic_renames") or []]
+
+
+def rename_topic(topic: str | None, renames: list[tuple]) -> str | None:
+    for pattern, new in renames or []:
+        if topic:
+            topic = pattern.sub(new, topic)
+    return topic
+
+
 def match_team(teams, topic, meeting_id) -> tuple[str, bool]:
     """(team, unmapped). First matching rule wins; no match -> default_team, unmapped."""
     default, rules = teams

@@ -222,10 +222,10 @@ const n=document.getElementById(b.dataset.copy),l=b.dataset.label||(b.dataset.la
 const done=()=>{b.textContent="Copied";setTimeout(()=>{b.textContent=l},2000)};
 (navigator.clipboard?navigator.clipboard.writeText(n.textContent):Promise.reject()).then(done,()=>{const r=document.createRange();r.selectNodeContents(n);const s=getSelection();s.removeAllRanges();s.addRange(r);b.textContent="Press Ctrl+C"})});
 document.addEventListener("submit",e=>{const f=e.target,m=f.dataset.confirm;if(m&&!confirm(m)){e.preventDefault();return}
-if(f.hasAttribute("data-busy")){e.preventDefault();const b=f.querySelector("button");b.disabled=true;b.textContent="Checking...";
-const say=m=>{const h=document.createElement("p");h.className="hint bad";h.setAttribute("role","alert");h.textContent=m;f.after(h);b.disabled=false;b.textContent="Check Zoom now"};
+if(f.hasAttribute("data-busy")){e.preventDefault();const b=f.querySelector("button"),label=b.textContent;b.disabled=true;b.textContent=f.dataset.busy||"Checking...";
+const say=m=>{const h=document.createElement("p");h.className="hint bad";h.setAttribute("role","alert");h.textContent=m;f.after(h);b.disabled=false;b.textContent=label};
 fetch(f.getAttribute("action")||location.pathname,{method:"POST",body:new URLSearchParams(new FormData(f)),credentials:"same-origin"})
-.then(r=>{if(r.status===409)say("A check is already running.");else if(!r.ok)say("Could not start the check (error "+r.status+"). Reload the page and try again.");refresh()})
+.then(r=>{if(r.status===409)say("A check or another job is already running. Try again in a few minutes.");else if(r.status===400)r.text().then(t=>say(t));else if(!r.ok)say("Could not start it (error "+r.status+"). Reload the page and try again.");refresh()})
 .catch(()=>say("Could not reach the server. Check your connection and try again."));
 live=true;setTimeout(refresh,2500);return}
 if(f.hasAttribute("data-needs-group")){const bs=f.querySelectorAll("input[name=groups]");const ok=[...bs].some(b=>b.checked);
@@ -412,6 +412,12 @@ def _cloud_card(lock: dict, totals: dict | None = None) -> str:
                     + (f'<p class="hint">Copying now:</p><ul class="nowcopy">{items}</ul>' if items else ""))
         elif p.get("phase") == "copying":
             state = '<span class="tag ok">Up to date</span> Nothing new to copy. Finishing the check.'
+        elif p.get("phase") == "renaming":
+            done, total = p.get("meetings_done", 0), p.get("meetings_total", 0)
+            state = (f'<span class="tag ok">Renaming</span> {esc(p.get("from_team"))} to {esc(p.get("to_team"))}: '
+                     f'{num(done)} of {num(total)} meetings, {num(p.get("files_copied", 0))} files copied so far.')
+            if total:
+                live = f'<progress max="{total}" value="{min(done, total)}" aria-label="Rename progress"></progress>'
         elif p.get("phase") == "finishing":
             state = '<span class="tag ok">Finishing</span> Saving meeting details and the search index.'
         else:
@@ -425,6 +431,12 @@ def _cloud_card(lock: dict, totals: dict | None = None) -> str:
     if lock.get("died"):
         state += ('<div class="hint">The previous check stopped unexpectedly. Press Check Zoom now to carry on; '
                   'anything already copied is kept.</div>')
+    elif last.get("by") == "rename-team" and not lock.get("running"):
+        res = (f'failed: {esc(last["error"])}' if last.get("error") else
+               f'{num(last.get("meetings", 0))} meetings moved, {num(last.get("files_copied", 0))} files copied'
+               + (f'; {num(last["meetings_left"])} left, press Rename again to carry on' if last.get("meetings_left") else ""))
+        state += (f'<div class="hint">Last job {esc(when(last.get("finished", "")))}: rename '
+                  f'{esc(last.get("old_team", ""))} to {esc(last.get("new_team", ""))}, {res}.</div>')
     elif last.get("finished") and not lock.get("running"):
         what = (f'failed: {esc(last["error"])}' if last.get("error") else
                 f'copied {num(last.get("files", 0))} files ({gb(last.get("bytes", 0))})'
@@ -535,8 +547,29 @@ def _reveal(origin: str, new_key: str) -> str:
 <p class="hint">The key on its own</p><div class="copyrow"><pre id="k">{esc(new_key)}</pre><button data-copy="k">Copy key</button></div></section>"""
 
 
+def _maintenance(teams: list, busy: bool) -> str:
+    """Maintenance jobs that run on the server (Vercel). teams: [(team, meetings)]."""
+    opts = "".join(f'<option value="{esc(t)}">{esc(t)} ({num(n)} meetings)</option>' for t, n in teams)
+    off = " disabled" if busy else ""
+    return (f'<details class="section"><summary>Maintenance <span class="aside">jobs that run on the server</span></summary>'
+            f'<form method="post" action="/admin" class="card" data-busy="Renaming..." '
+            f'data-confirm="Rename this team? Its recordings are copied to the new folder and names in R2.">'
+            f'<input type="hidden" name="action" value="rename_team"><h3>Rename a team</h3>'
+            f'<p class="hint">Copies the team\'s recordings in R2 to a new folder and file names, and switches the archive, '
+            f'search and MCP to them. Future Zoom meetings with the old name are filed under the new one. Access keys '
+            f'keep working. The old copies are kept (this site never deletes); a big team can take more than one run.</p>'
+            f'<div class="field"><label for="rt">Team</label><select id="rt" name="team" required>{opts}</select></div>'
+            f'<div class="field"><label for="rn">New name</label><input id="rn" type="text" name="new_name" required '
+            f'maxlength="60" placeholder="Human Performance Intelligence" autocomplete="off"></div>'
+            f'<div class="field"><label for="rz">Zoom meeting name to replace (optional)</label><input id="rz" type="text" '
+            f'name="zoom_name" maxlength="60" placeholder="MoodChanger" autocomplete="off">'
+            f'<p class="hint">The words in Zoom\'s meeting name that should become the new name. Empty: the team name.</p></div>'
+            f'<div class="actions"><button class="primary"{off}>Rename team</button></div></form></details>')
+
+
 def render_admin(*, status, keys: list, log: list, groups: dict, origin: str, nonce: str,
-                 new_key: str = "", error: str = "", run=None, run_log: list | None = None, cloud: dict | None = None) -> str:
+                 new_key: str = "", error: str = "", run=None, run_log: list | None = None, cloud: dict | None = None,
+                 teams: list | None = None) -> str:
     """status: dict or None; keys: dicts with id, name, key_prefix, state, expires_at, groups(list), last_used_at;
     log: dicts with at, tool, meeting_key, result, name; groups: {id: {label, description}};
     run: runctl.running() dict or None; run_log: last lines of sync.log."""
@@ -564,6 +597,7 @@ def render_admin(*, status, keys: list, log: list, groups: dict, origin: str, no
 <fieldset><legend>Access</legend><p class="hint">Pick at least one group. You can change this later.</p>{boxes}</fieldset>
 <div class="actions"><button class="primary">Create key</button></div></form>
 <div class="scroll"><table class="keys"><caption class="sr-only">API keys</caption><tr><th scope="col">Name</th><th scope="col">Prefix</th><th scope="col">State</th><th scope="col">Access</th><th scope="col">Last used</th><th scope="col"><span class="sr-only">Actions</span></th></tr>{key_rows}</table></div>
+{_maintenance(teams, bool((cloud or {}).get("running"))) if teams is not None else ""}
 <details class="section"><summary>Recent access <span class="aside">last 50 calls</span></summary>
 <div class="scroll"><table><caption class="sr-only">Recent access log</caption><tr><th scope="col">When</th><th scope="col">Key</th><th scope="col">Tool</th><th scope="col">Meeting</th><th scope="col">Result</th></tr>{log_rows}</table></div></details>
 </main>""", live=bool(run) or bool((cloud or {}).get("running")))

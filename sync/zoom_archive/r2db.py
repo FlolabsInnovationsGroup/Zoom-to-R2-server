@@ -26,6 +26,7 @@ from .r2 import Conflict
 KEYS = {"manifest": "_system/manifest.sqlite", "search": "_system/search.sqlite", "keys": "_system/keys.sqlite"}
 LOG_PREFIX = "_system/access-log/"
 LOCK_KEY = "_system/sync-lock.json"
+RENAMES_KEY = "_system/team-renames.json"  # team renames made on the admin page (see rename_team.py)
 CHECK_EVERY = 30      # seconds between "did it change in R2?" checks per file
 LOCK_STALE = 120  # seconds without a renewal = the run died (a live run renews it every few seconds)
 
@@ -183,6 +184,57 @@ def release_lock(r2, token: str, summary: dict) -> None:
         r2.write_if(LOCK_KEY, json.dumps({"running": False, "last": summary}).encode(), r["ETag"])
     except Exception:  # noqa: BLE001 - a stale lock frees itself after LOCK_STALE
         pass
+
+
+_rules_cache: dict = {"at": 0.0, "rules": []}
+
+
+def team_renames(r2, fresh: bool = False) -> list[dict]:
+    """[{from_team, to_team, to_name, zoom_name}] saved by Maintenance > Rename a team. Cached CHECK_EVERY s."""
+    if not fresh and time.time() - _rules_cache["at"] < CHECK_EVERY:
+        return _rules_cache["rules"]
+    try:
+        rules = json.loads(r2.read(RENAMES_KEY)).get("renames", [])
+    except Exception:  # noqa: BLE001 - none saved yet
+        rules = []
+    _rules_cache.update(at=time.time(), rules=rules)
+    return rules
+
+
+def save_team_rename(r2, rule: dict) -> None:
+    """Add or replace the rule for rule["from_team"] (conditional write, retried on a clash)."""
+    for _ in range(3):
+        try:
+            r = r2.s3.get_object(Bucket=r2.bucket, Key=RENAMES_KEY)
+            etag, rules = r["ETag"], json.loads(r["Body"].read()).get("renames", [])
+        except Exception:  # noqa: BLE001 - first rule
+            etag, rules = None, []
+        rules = [x for x in rules if x["from_team"] != rule["from_team"]] + [rule]
+        try:
+            r2.write_if(RENAMES_KEY, json.dumps({"renames": rules}, indent=1).encode(), etag)
+            _rules_cache["at"] = 0.0
+            return
+        except Conflict:
+            continue
+    raise Conflict(RENAMES_KEY)
+
+
+def apply_team_renames(rules: list[dict]) -> None:
+    """Old team names keep their access: a key allowed the old team is allowed the new one."""
+    from . import access
+    access.TEAM_ALIASES.clear()
+    access.TEAM_ALIASES.update({r["to_team"]: r["from_team"] for r in rules})
+
+
+def rename_patterns(rules: list[dict]) -> list[tuple]:
+    """Topic renames for rename_topic(): the Zoom meeting name (any case, any spacing) -> the new name."""
+    import re
+    out = []
+    for r in rules:
+        words = [w for w in re.split(r"[\s_-]+", r.get("zoom_name") or r["from_team"]) if w]
+        if words and r.get("to_name"):
+            out.append((re.compile(r"[\s_-]*".join(re.escape(w) for w in words), re.I), r["to_name"]))
+    return out
 
 
 def lock_state(r2) -> dict:

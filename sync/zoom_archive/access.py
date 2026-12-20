@@ -33,6 +33,9 @@ def parse_groups(raw) -> list[str]:
     return [g for g in v if isinstance(g, str) and g in GROUPS] if isinstance(v, list) else []
 
 
+TEAM_ALIASES: dict[str, str] = {}  # renamed team -> its old name (Maintenance > Rename a team); kept in R2
+
+
 def can_read(groups: list[str], account: str, team: str) -> bool:
     """Any group allows (account, team): account "*" = any account, `teams` = only these, `teams_except` = all but
     these, neither = whole account."""
@@ -40,10 +43,11 @@ def can_read(groups: list[str], account: str, team: str) -> bool:
         for r in GROUPS.get(g, {}).get("allow", []):
             if r["account"] not in ("*", account):
                 continue
+            old = TEAM_ALIASES.get(team)
             if "teams" in r:
-                ok = team in r["teams"]
+                ok = team in r["teams"] or (old is not None and old in r["teams"])
             elif "teams_except" in r:
-                ok = team not in r["teams_except"]
+                ok = team not in r["teams_except"] and (old is None or old not in r["teams_except"])
             else:
                 ok = True
             if ok:

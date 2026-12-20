@@ -15,7 +15,8 @@ from pathlib import Path
 from . import runctl, search
 from . import zoom as zmod
 from .manifest import now
-from .naming import account_slug, assign_file_names, format_utc, match_team, meeting_path
+from .naming import (account_slug, assign_file_names, format_utc, load_renames, match_team, meeting_path,
+                     rename_topic)
 from .outputs import group, is_complete, meeting_object
 from .r2 import Conflict, SizeMismatch
 from .vtt import parse_vtt
@@ -31,6 +32,9 @@ class Stopped(Exception):
 class Ctx:
     def __init__(self, cfg, zoom, r2, db, teams, accounts, mode, dry=False):
         self.cfg, self.zoom, self.r2, self.db, self.teams, self.accounts = cfg, zoom, r2, db, teams, accounts
+        teams_yaml = getattr(cfg, "teams_yaml", None)
+        self.renames = load_renames(teams_yaml) if teams_yaml else []  # e.g. MoodChanger -> Human Performance Intelligence
+        self.team_alias: dict[str, str] = {}  # old team -> new team (renames saved on the admin page)
         self.mode, self.dry = mode, dry
         self.lock = threading.Lock()
         self.n = defaultdict(int)          # done, failed, skipped, bytes, planned, planned_bytes
@@ -176,6 +180,8 @@ def plan_meeting(ctx: Ctx, m: dict, user_email: str) -> list[tuple[dict, dict]] 
     has_transcript = any((f.get("file_type") or "").upper() == "TRANSCRIPT" for f in ready)
     if not_ready and not has_transcript and min_words():
         return None  # deciding on transcript length: wait until Zoom has finished the transcript
+    zoom_topic = m.get("topic")
+    m = {**m, "topic": rename_topic(zoom_topic, ctx.renames)}  # old meeting names -> current ones
     uuid, host = m["uuid"], m.get("host_email") or user_email
     old = ctx.db.q("SELECT * FROM files WHERE meeting_uuid = ?", (uuid,))
     done = {r["zoom_file_id"]: r for r in old if r["status"] == "verified"}
@@ -185,6 +191,9 @@ def plan_meeting(ctx: Ctx, m: dict, user_email: str) -> list[tuple[dict, dict]] 
     else:
         account = account_slug(host, ctx.accounts)
         team, unmapped = match_team(ctx.teams, m.get("topic"), m["id"])
+        if unmapped:  # the rules may only know Zoom's (old) meeting name
+            team, unmapped = match_team(ctx.teams, zoom_topic, m["id"])
+        team = ctx.team_alias.get(team, team)
         if unmapped:
             account = UNMAPPED_ACCOUNT
     start = format_utc(m["start_time"])

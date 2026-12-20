@@ -344,3 +344,39 @@ def test_ready_files_are_copied_while_zoom_still_processes_the_rest(env, fake_zo
     rows = [r for r in manifest_rows(env["MANIFEST_PATH"]) if r["topic"] == "Design Team"]
     assert rows and all(r["status"] == "verified" for r in rows)  # what was ready is in R2 already
     assert str(other["id"]) not in {r["zoom_file_id"] for r in rows}  # still processing: comes on a later run
+
+
+def test_moodchanger_meetings_are_filed_as_human_performance_intelligence(env, fake_zoom, bucket, run_cli):
+    fake_zoom.add_user(PM)
+    fake_zoom.add_meeting(PM, "MoodChanger Meeting", "2026-11-01T16:00:00Z", files=[
+        {"file_type": "M4A", "recording_type": "audio_only", "size": 900}])
+    assert run_cli("--mode", "backfill")[0] == 0
+    rows = manifest_rows(env["MANIFEST_PATH"])
+    assert rows and all(r["team"] == "human-performance-intelligence" and
+                        r["topic"] == "Human Performance Intelligence Meeting" for r in rows)
+    keys = list(recording_keys(bucket))
+    assert keys and all(k.startswith("pm-account/human-performance-intelligence/") and "moodchanger" not in k for k in keys)
+
+
+def test_rename_team_copies_to_new_names_and_never_deletes(env, fake_zoom, bucket, run_cli, monkeypatch, tmp_path):
+    import json
+    from zoom_archive import r2db, rename_team
+    monkeypatch.setenv("ZOOM_ARCHIVE_TMP", str(tmp_path / "r2db"))
+    monkeypatch.setattr(r2db, "_state", {})
+    three_users(fake_zoom)
+    assert run_cli("--mode", "backfill")[0] == 0  # also saves the manifest to R2 (_system/)
+    old = {k for k in recording_keys(bucket) if k.startswith("pm-account/design/")}
+    assert old
+    got = rename_team.rename_team("design", "design-renamed", tmp_path)
+    assert got["meetings"] == 1 and got["files_copied"] == len(old)
+    new = {k for k in recording_keys(bucket) if k.startswith("pm-account/design-renamed/")}
+    assert len(new) == len(old)
+    assert old <= set(recording_keys(bucket))  # the old copies are never deleted by the app
+    assert any(k.endswith("meeting.json") for k in list_keys(bucket, "pm-account/design-renamed/"))
+    import sqlite3
+    c = sqlite3.connect(r2db.pull(rename_team.R2(rename_team.load_config()), "manifest", fresh=True))
+    rows = c.execute("SELECT team, r2_key FROM files WHERE topic = 'Design Team'").fetchall()
+    assert rows and all(t == "design-renamed" and k.startswith("pm-account/design-renamed/") for t, k in rows)
+    moved = json.loads((tmp_path / "rename-design.json").read_text())["moved"]
+    assert {m["old"] for m in moved} >= old
+    assert rename_team.rename_team("design-renamed", "design-renamed", tmp_path)["files_copied"] == 0  # rerun is safe

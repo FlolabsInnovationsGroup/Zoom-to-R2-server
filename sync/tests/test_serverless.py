@@ -279,3 +279,42 @@ def test_meetings_deleted_in_zoom_stop_waiting_but_trash_ones_keep_waiting(cloud
     kept = [r for r in rows if r[0] == trash_uuid]
     assert gone and all(r[1] == "skipped" and "deleted in Zoom" in r[2] for r in gone)
     assert kept and all(r[1] == "pending" for r in kept)  # still recoverable from Zoom's Trash
+
+
+def test_maintenance_rename_runs_on_the_server_and_saves_the_rule(cclient, monkeypatch):
+    from zoom_archive import rename_team as rt
+    calls = []
+    monkeypatch.setattr(rt, "rename_team", lambda old, new, out, deadline, renames: calls.append((old, new, renames)) or {})
+    cclient.post("/admin/login", data={"password": PASSWORD}, headers=ORIGIN)
+    page = cclient.get("/admin").text
+    assert "Rename a team" in page and 'option value="design"' in page
+    bad = admin_post(cclient, {"action": "rename_team", "team": "nope", "new_name": "X"})
+    assert bad.status_code == 400 and not calls
+    assert admin_post(cclient, {"action": "rename_team", "team": "design", "new_name": "design"}).status_code == 400
+    r = admin_post(cclient, {"action": "rename_team", "team": "design", "new_name": "Product Design", "zoom_name": "Design Team"})
+    assert r.status_code == 303 and calls and calls[0][:2] == ("design", "product-design")
+    rules = json.loads(admin_s3().get_object(Bucket=cclient.bucket, Key=r2db.RENAMES_KEY)["Body"].read())["renames"]
+    assert rules == [{**rules[0], "from_team": "design", "to_team": "product-design", "to_name": "Product Design",
+                      "zoom_name": "Design Team"}]
+
+
+def test_a_renamed_team_keeps_its_access(cloud_env):
+    from zoom_archive.access import can_read
+    r2db.apply_team_renames([{"from_team": "design", "to_team": "product-design"}])
+    try:
+        assert can_read(["member"], "pm", "product-design") and not can_read(["restricted"], "pm", "product-design")
+        assert not can_read(["member"], "john", "product-design")
+    finally:
+        r2db.apply_team_renames([])
+
+
+def test_new_meetings_of_a_renamed_team_go_to_the_new_folder(cloud_env, fake_zoom):
+    three_users(fake_zoom)
+    fake_zoom.add_meeting("PM@flomad.com", "Weekly FrontEnd Sync", "2026-11-06T09:30:00Z", files=[
+        {"file_type": "M4A", "recording_type": "audio_only", "size": 900}])
+    r2 = R2(load_config())
+    r2db.save_team_rename(r2, {"from_team": "frontend", "to_team": "web-team", "to_name": "Web Team",
+                               "zoom_name": "Weekly FrontEnd"})
+    assert cloud.run_sync("cron")["ok"]
+    keys = r2_keys(cloud_env["bucket"], "pm-account/web-team/")
+    assert any("web-team-sync" in k for k in keys), keys

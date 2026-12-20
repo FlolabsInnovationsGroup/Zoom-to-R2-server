@@ -36,6 +36,7 @@ from .mcp_server import CALLER, Archive, build_mcp
 from .outputs import status_json
 
 COOKIE = "fl_session"
+RENAME_SECONDS = 600  # a rename started on the admin page copies for this long, then says what is left
 WATCH_SECONDS = 12 * 3600  # each opening of a watch link gets an R2 link valid this long (a full meeting plays through)
 NEW_KEY_COOKIE = "fl_new_key"  # signed, 2 minutes, read once: carries a just-created key across the redirect
 SESSION_SECONDS = 12 * 3600
@@ -124,6 +125,7 @@ def create_app(cfg: dict | None = None) -> Starlette:
     if serverless:
         if r2db.pull(rw, "keys") is None:  # first start: create the (empty) key list in R2
             r2db.edit(rw, "keys", lambda p: None, create=init_keys_db)
+        r2db.apply_team_renames(r2db.team_renames(rw, fresh=True))
     else:
         init_keys_db(db_path)
     # Permanent watch/download links: /v/<token>, token = signed [api key id, R2 key]. Changing anything in it
@@ -180,11 +182,17 @@ def create_app(cfg: dict | None = None) -> Starlette:
             for k in keys:
                 k["last_used_at"] = last_used.get(k["id"]) or k.get("last_used_at")
             cloud = r2db.lock_state(rw)
+        teams = None
+        if serverless:
+            got = read_manifest(manifest_path, "SELECT team, COUNT(DISTINCT meeting_uuid) AS n FROM files "
+                                               "GROUP BY team ORDER BY team")
+            teams = [(r["team"], r["n"]) for r in got[0]] if got else []
         nonce = token_urlsafe(12)
         page = admin_page.render_admin(status=live_status(manifest_path), keys=keys, log=calls,
                                        run=None if serverless else runctl.running(manifest_path),
                                        run_log=[] if serverless else runctl.log_tail(manifest_path, 15),
-                                       cloud=cloud, groups=GROUPS, origin=cfg.get("origin") or origin_of(request),
+                                       cloud=cloud, teams=teams, groups=GROUPS,
+                                       origin=cfg.get("origin") or origin_of(request),
                                        nonce=nonce, new_key=new_key, error=error)
         return html(page, nonce, status)
 
@@ -250,6 +258,31 @@ def create_app(cfg: dict | None = None) -> Starlette:
             return PlainTextResponse("Forbidden", 403)
         form = await request.form()
         action = form.get("action")
+        if action == "rename_team" and serverless:
+            from . import rename_team as rt
+            got = read_manifest(manifest_path, "SELECT DISTINCT team FROM files")
+            known = {r["team"] for r in got[0]} if got else set()
+            old = str(form.get("team") or "")
+            new_name = " ".join(str(form.get("new_name") or "").split())[:60]
+            new = rt.team_slug(new_name)
+            zoom_name = " ".join(str(form.get("zoom_name") or "").split())[:60] or old
+            if old not in known or not new or new == old:
+                return PlainTextResponse("Pick a team and give it a different new name.", 400)
+            if new in known and not any(x["from_team"] == old and x["to_team"] == new
+                                        for x in r2db.team_renames(rw, fresh=True)):
+                return PlainTextResponse(f"A team called {new} already exists. Pick another name.", 400)
+            rule = {"from_team": old, "to_team": new, "to_name": new_name, "zoom_name": zoom_name, "at": now_iso()}
+            try:
+                await asyncio.to_thread(r2db.save_team_rename, rw, rule)
+                rules = r2db.team_renames(rw, fresh=True)
+                r2db.apply_team_renames(rules)
+                await asyncio.to_thread(rt.rename_team, old, new, None, time.time() + RENAME_SECONDS,
+                                        r2db.rename_patterns(rules))
+            except RuntimeError as e:
+                if "sync is running" in str(e):
+                    return PlainTextResponse("busy", 409)
+                raise
+            return RedirectResponse("/admin", 303)
         if action == "sync_now" and serverless:
             from . import cloud as cloud_sync
             got = await asyncio.to_thread(cloud_sync.run_sync, "admin")
@@ -400,6 +433,7 @@ def create_app(cfg: dict | None = None) -> Starlette:
                 names = ["manifest", "keys"] + (["search"] if scope["path"].startswith("/mcp") else [])
                 for n in names:
                     await asyncio.to_thread(r2db.pull, rw, n)
+                r2db.apply_team_renames(await asyncio.to_thread(r2db.team_renames, rw))
             await self.app(scope, receive, send)
 
     mcp_app = McpApp()

@@ -311,7 +311,9 @@ def test_recording_links_are_permanent_one_file_and_group_checked(client):
     # tampering: another file or meeting under the same token never opens
     token = path(watch).split("/", 1)[1]
     assert client.get(f"/v/{token[:-2]}xx", follow_redirects=False).status_code == 404
-    assert client.get("/v/" + token.replace("a", "b", 1), follow_redirects=False).status_code == 404
+    i = len(token) // 3  # change one character in the middle of the signed part
+    assert client.get("/v/" + token[:i] + ("A" if token[i] != "A" else "B") + token[i + 1:],
+                      follow_redirects=False).status_code == 404
     hidden = call(client, member, "get_recording_links", {"meeting_key": KEYS["operations"]})
     assert hidden[1] and "/v/" not in hidden[0]
     everything = call(client, adm, "get_recording_links", {"meeting_key": KEYS["design"]})[0]

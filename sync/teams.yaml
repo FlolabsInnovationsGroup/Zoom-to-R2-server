@@ -37,8 +37,8 @@ rules:
   - team: multi-modal-perception
     contains: ["multi-modal perception"]
 
-  - team: moodchanger
-    contains: ["moodchanger", "moodchanger meeting"]
+  - team: human-performance-intelligence   # was "moodchanger" (renamed December 2026)
+    contains: ["human performance intelligence", "moodchanger", "mood changer"]
 
   - team: humanoid
     contains: ["humanoid"]
@@ -94,3 +94,9 @@ rules:
     regex:
       - "^\\s*my meeting\\s*$"
       - "^\\s*flo labs['’]s zoom meeting\\s*$"
+
+# Old meeting names replaced in the topic before anything is named or filed, until the Zoom meeting itself is
+# renamed (case ignored). Folder and file names, the archive and the MCP all show the new name.
+topic_renames:
+  - from: "mood\\s*changer"
+    to: "Human Performance Intelligence"
