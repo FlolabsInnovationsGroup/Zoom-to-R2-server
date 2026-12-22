@@ -22,9 +22,9 @@ import time
 from pathlib import Path
 
 from . import r2db
-from .config import load_config
+from .config import SYNC_DIR, load_config
 from .manifest import Manifest, now
-from .naming import load_renames, meeting_path, r2_folder, rename_topic, slugify, topic_slug
+from .naming import load_renames, load_teams, meeting_path, r2_folder, rename_topic, slugify, topic_for_rule
 from .outputs import group, is_complete, meeting_object
 from .r2 import R2
 
@@ -35,12 +35,32 @@ def team_slug(name: str) -> str:
     return slugify(name)[:60].strip("-")
 
 
+def check_rename(old: str, new: str, archived: set, rules: list[dict]) -> str | None:
+    """Why this rename must not run, or None. A new name that any team rule or access group already uses is refused:
+    it would mix two teams, or open restricted meetings to keys allowed that name."""
+    from .access import GROUPS
+    default, team_rules = load_teams(SYNC_DIR / "teams.yaml")
+    if old not in archived or not new or new == old:
+        return "Pick a team and give it a different new name."
+    if default in (old, new):
+        return f'"{default}" holds the meetings that belong to no team, so it can\'t be renamed or used as a new name.'
+    if any(r["from_team"] == old and r["to_team"] == new for r in rules):
+        return None  # carrying on with an unfinished rename
+    if any(r["from_team"] == new and r["to_team"] == old for r in rules) and new not in archived:
+        return None  # back to its earlier name
+    used = archived | {t for t, *_ in team_rules} | {r[k] for r in rules for k in ("from_team", "to_team")}
+    for g in GROUPS.values():
+        for a in g.get("allow", []):
+            used |= set(a.get("teams", [])) | set(a.get("teams_except", []))
+    return f'The name "{new}" is already used by a team. Pick another name.' if new in used else None
+
+
 def rename_team(old: str, new: str, out_dir: Path | None = None, deadline: float | None = None,
-                extra_renames: list | None = None) -> dict:
+                rule: dict | None = None) -> dict:
     cfg = load_config()
     r2 = R2(cfg)
-    renames = load_renames(cfg.teams_yaml) + list(extra_renames or [])
-    token = r2db.take_lock(r2, "rename-team")
+    renames = load_renames(cfg.teams_yaml)
+    token = r2db.take_lock(r2, "rename-team", {"phase": "renaming", "from_team": old, "to_team": new})
     if not token:
         raise RuntimeError("A sync is running. Try again in a few minutes.")
     stop = threading.Event()
@@ -66,8 +86,11 @@ def rename_team(old: str, new: str, out_dir: Path | None = None, deadline: float
             if deadline and time.time() > deadline:
                 break
             first = mrows[0]
-            old_key, old_slug = first["meeting_key"], topic_slug(first["topic"], first["meeting_id"])
+            old_key = first["meeting_key"]
+            old_slug = old_key.rsplit("/", 1)[-1].split("_", 2)[2].rsplit("_", 1)[0]  # <day>_<time>_<slug>_<hash>
             topic = rename_topic(first["topic"], renames)
+            if rule:
+                topic = topic_for_rule(topic, rule)
             path = meeting_path(first["account"], new, first["meeting_id"], uuid, topic, first["start_time_utc"])
             updates = []
             for r in mrows:

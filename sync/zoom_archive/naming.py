@@ -124,6 +124,31 @@ def rename_topic(topic: str | None, renames: list[tuple]) -> str | None:
     return topic
 
 
+def _words_pattern(name: str):
+    """The words of a name in order, any case, any spacing: "Design Team" also finds "design-team"."""
+    words = [re.escape(w) for w in re.split(r"[\s_-]+", name or "") if w]
+    return re.compile(r"(?<![^\W_])" + r"[\s_-]*".join(words) + r"(?![^\W_])", re.I) if words else None
+
+
+def topic_for_rule(topic: str | None, rule: dict) -> str | None:
+    """Zoom's meeting name with the team's new name in it. A name that already has it is left alone (unless the new
+    name is just part of the old one, as in "Product Design" back to "Design")."""
+    old_text = rule.get("zoom_name") or rule["from_team"]
+    has_new, old_name = _words_pattern(rule["to_name"]), _words_pattern(old_text)
+    if not topic or not old_name or (has_new and has_new.search(topic) and not has_new.search(old_text)):
+        return topic
+    return old_name.sub(lambda _: rule["to_name"], topic, count=1)
+
+
+def apply_team_rules(rules: list[dict], team: str, unmapped: bool, topic: str | None) -> tuple[str, bool, str | None]:
+    """(team, unmapped, topic) after the renames made on the admin page. The rule is picked by the meeting's team,
+    or, for a meeting no team matches, by the new name (the meeting was renamed in Zoom too)."""
+    rule = next((r for r in rules if r["from_team"] == team), None)
+    if rule is None and unmapped:
+        rule = next((r for r in rules if (p := _words_pattern(r["to_name"])) and p.search(topic or "")), None)
+    return (rule["to_team"], False, topic_for_rule(topic, rule)) if rule else (team, unmapped, topic)
+
+
 def match_team(teams, topic, meeting_id) -> tuple[str, bool]:
     """(team, unmapped). First matching rule wins; no match -> default_team, unmapped."""
     default, rules = teams

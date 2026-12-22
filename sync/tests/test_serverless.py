@@ -284,7 +284,7 @@ def test_meetings_deleted_in_zoom_stop_waiting_but_trash_ones_keep_waiting(cloud
 def test_maintenance_rename_runs_on_the_server_and_saves_the_rule(cclient, monkeypatch):
     from zoom_archive import rename_team as rt
     calls = []
-    monkeypatch.setattr(rt, "rename_team", lambda old, new, out, deadline, renames: calls.append((old, new, renames)) or {})
+    monkeypatch.setattr(rt, "rename_team", lambda old, new, out, deadline, rule: calls.append((old, new, rule)) or {})
     cclient.post("/admin/login", data={"password": PASSWORD}, headers=ORIGIN)
     page = cclient.get("/admin").text
     assert "Rename a team" in page and 'option value="design"' in page
@@ -318,3 +318,62 @@ def test_new_meetings_of_a_renamed_team_go_to_the_new_folder(cloud_env, fake_zoo
     assert cloud.run_sync("cron")["ok"]
     keys = r2_keys(cloud_env["bucket"], "pm-account/web-team/")
     assert any("web-team-sync" in k for k in keys), keys
+
+
+def test_a_rename_only_touches_its_own_team():
+    from zoom_archive.naming import apply_team_rules, load_teams, match_team
+    teams = load_teams("teams.yaml") if __import__("os").path.exists("teams.yaml") else load_teams(load_config().teams_yaml)
+    rules = [{"from_team": "design", "to_team": "product-design", "to_name": "Product Design", "zoom_name": "design"}]
+
+    def filed(topic):
+        return apply_team_rules(rules, *match_team(teams, topic, 1), topic)
+
+    assert filed("Design Team") == ("product-design", False, "Product Design Team")
+    assert filed("Design Marketing & Data Analytics") == ("design-marketing-data", False, "Design Marketing & Data Analytics")
+    assert filed("Product Design Team")[2] == "Product Design Team"  # already the new name: not doubled
+    assert filed("Emad catchup") == ("misc", True, "Emad catchup")
+    web_team = [{"from_team": "frontend", "to_team": "web-team", "to_name": "Web Team", "zoom_name": "Weekly FrontEnd"}]
+    assert apply_team_rules(web_team, "misc", True, "Web Team sync") == ("web-team", False, "Web Team sync")  # renamed in Zoom
+
+
+def test_renaming_twice_or_back_keeps_access():
+    from zoom_archive.access import can_read
+    step = lambda a, b: {"from_team": a, "to_team": b, "to_name": b, "zoom_name": a}  # noqa: E731
+    once = r2db.with_rename([], step("design", "studio"))
+    twice, back = r2db.with_rename(once, step("studio", "creative")), r2db.with_rename(once, step("studio", "design"))
+    try:
+        r2db.apply_team_renames(twice)
+        assert {r["from_team"]: r["to_team"] for r in twice} == {"design": "creative", "studio": "creative"}
+        assert can_read(["member"], "pm", "creative") and not can_read(["restricted"], "pm", "creative")
+        r2db.apply_team_renames(back)
+        assert [(r["from_team"], r["to_team"]) for r in back] == [("studio", "design")] and can_read(["member"], "pm", "design")
+    finally:
+        r2db.apply_team_renames([])
+
+
+def test_a_rename_can_not_open_restricted_meetings():
+    """"space" is a Member team: HR renamed to it would become readable by every Member key."""
+    from zoom_archive.rename_team import check_rename
+    archived = {"hr", "design", "misc"}
+    assert "already used" in check_rename("hr", "space", archived, [])
+    assert "already used" in check_rename("design", "operations", archived, [])
+    assert check_rename("misc", "other", archived, []) and check_rename("design", "misc", archived, [])
+    assert check_rename("hr", "people-team", archived, []) is None
+    unfinished = [{"from_team": "hr", "to_team": "people-team"}]
+    assert check_rename("hr", "people-team", archived | {"people-team"}, unfinished) is None  # carry on
+    assert check_rename("people-team", "hr", {"people-team"}, unfinished) is None  # and back
+
+
+def test_a_busy_server_refuses_a_rename_before_saving_anything(cclient):
+    r2 = R2(load_config())
+    cclient.post("/admin/login", data={"password": PASSWORD}, headers=ORIGIN)
+    assert r2db.take_lock(r2, "cron")
+    r = admin_post(cclient, {"action": "rename_team", "team": "design", "new_name": "Product Design"})
+    assert r.status_code == 409 and not r2_keys(cclient.bucket, r2db.RENAMES_KEY)
+
+
+def test_admin_card_shows_a_rename_from_its_first_second():
+    from zoom_archive import admin_page
+    lock = {"running": True, "progress": {"phase": "renaming", "from_team": "design", "to_team": "product-design"}}
+    html = admin_page._cloud_card(lock, {"files": 10})
+    assert "design to product-design" in html and "Busy..." in html and "Checking" not in html

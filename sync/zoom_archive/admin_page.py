@@ -225,9 +225,9 @@ document.addEventListener("submit",e=>{const f=e.target,m=f.dataset.confirm;if(m
 if(f.hasAttribute("data-busy")){e.preventDefault();const b=f.querySelector("button"),label=b.textContent;b.disabled=true;b.textContent=f.dataset.busy||"Checking...";
 const say=m=>{const h=document.createElement("p");h.className="hint bad";h.setAttribute("role","alert");h.textContent=m;f.after(h);b.disabled=false;b.textContent=label};
 fetch(f.getAttribute("action")||location.pathname,{method:"POST",body:new URLSearchParams(new FormData(f)),credentials:"same-origin"})
-.then(r=>{if(r.status===409)say("A check or another job is already running. Try again in a few minutes.");else if(r.status===400)r.text().then(t=>say(t));else if(!r.ok)say("Could not start it (error "+r.status+"). Reload the page and try again.");refresh()})
+.then(r=>{if(r.status===409)say("A check or another job is already running. Try again in a few minutes.");else if(r.status===400)r.text().then(t=>say(t));else if(!r.ok)say("Could not start it (error "+r.status+"). Reload the page and try again.");else if(!f.closest("#sync")){location.reload();return}refresh()})
 .catch(()=>say("Could not reach the server. Check your connection and try again."));
-live=true;setTimeout(refresh,2500);return}
+live=true;setTimeout(refresh,2500);if(!f.closest("#sync"))setTimeout(()=>{if(b.disabled)document.getElementById("sync").scrollIntoView({behavior:"smooth",block:"center"})},1200);return}
 if(f.hasAttribute("data-needs-group")){const bs=f.querySelectorAll("input[name=groups]");const ok=[...bs].some(b=>b.checked);
 if(bs.length)bs[0].setCustomValidity(ok?"":"Choose at least one access group.");if(!ok){bs[0].reportValidity();e.preventDefault()}}
 if(!e.defaultPrevented&&f.method==="post"){const b=f.querySelector("button");if(b)setTimeout(()=>{b.disabled=true},0)}});
@@ -447,7 +447,7 @@ def _cloud_card(lock: dict, totals: dict | None = None) -> str:
     off = " disabled" if lock.get("running") else ""
     btn = (f'<form method="post" action="/admin" data-busy>'
            f'<input type="hidden" name="action" value="sync_now"><button class="primary"{off}>'
-           f'{"Checking..." if off else "Check Zoom now"}</button></form>')
+           f'{("Busy..." if (lock.get("progress") or {}).get("phase") == "renaming" else "Checking...") if off else "Check Zoom now"}</button></form>')
     hint = ("Zoom is checked automatically every 2 hours. New recordings are copied to R2, newest first; "
             "anything not finished in one check is picked up by the next.")
     return (f'<section class="card" aria-labelledby="rc"><div class="run"><div><h3 id="rc">Zoom to R2</h3>'

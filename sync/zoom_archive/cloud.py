@@ -75,9 +75,7 @@ def run_sync(who: str) -> dict:
         ctx = archive.Ctx(cfg, Zoom(cfg), r2, db, load_teams(cfg.teams_yaml),
                           load_accounts(CONTRACTS / "access_groups.json"), "sync")
         ctx.deadline = time.time() + deadline_seconds()
-        rules = r2db.team_renames(r2, fresh=True)
-        ctx.renames += r2db.rename_patterns(rules)
-        ctx.team_alias = {x["from_team"]: x["to_team"] for x in rules}
+        ctx.team_rules = r2db.team_renames(r2, fresh=True)
         done = threading.Event()
 
         def keep_saving():

@@ -15,7 +15,7 @@ from pathlib import Path
 from . import runctl, search
 from . import zoom as zmod
 from .manifest import now
-from .naming import (account_slug, assign_file_names, format_utc, load_renames, match_team, meeting_path,
+from .naming import (account_slug, apply_team_rules, assign_file_names, format_utc, load_renames, match_team, meeting_path,
                      rename_topic)
 from .outputs import group, is_complete, meeting_object
 from .r2 import Conflict, SizeMismatch
@@ -34,7 +34,7 @@ class Ctx:
         self.cfg, self.zoom, self.r2, self.db, self.teams, self.accounts = cfg, zoom, r2, db, teams, accounts
         teams_yaml = getattr(cfg, "teams_yaml", None)
         self.renames = load_renames(teams_yaml) if teams_yaml else []  # e.g. MoodChanger -> Human Performance Intelligence
-        self.team_alias: dict[str, str] = {}  # old team -> new team (renames saved on the admin page)
+        self.team_rules: list[dict] = []  # team renames saved on the admin page (r2db.team_renames)
         self.mode, self.dry = mode, dry
         self.lock = threading.Lock()
         self.n = defaultdict(int)          # done, failed, skipped, bytes, planned, planned_bytes
@@ -185,15 +185,17 @@ def plan_meeting(ctx: Ctx, m: dict, user_email: str) -> list[tuple[dict, dict]] 
     uuid, host = m["uuid"], m.get("host_email") or user_email
     old = ctx.db.q("SELECT * FROM files WHERE meeting_uuid = ?", (uuid,))
     done = {r["zoom_file_id"]: r for r in old if r["status"] == "verified"}
-    if done:  # a meeting never moves once something was archived under it
+    matched, unmapped = match_team(ctx.teams, m["topic"], m["id"])
+    if unmapped:  # the rules may only know Zoom's (old) meeting name
+        matched, unmapped = match_team(ctx.teams, zoom_topic, m["id"])
+    team, unmapped, topic = apply_team_rules(ctx.team_rules, matched, unmapped, m["topic"])
+    if done:  # a meeting never moves once something was archived under it (only rename_team moves it, as a whole)
         v = next(iter(done.values()))
+        waiting = any(r["from_team"] == v["team"] for r in ctx.team_rules)  # its rename has not reached it yet
         account, team, unmapped = v["account"], v["team"], bool(v["unmapped"])
+        m["topic"] = v["topic"] if waiting else topic
     else:
-        account = account_slug(host, ctx.accounts)
-        team, unmapped = match_team(ctx.teams, m.get("topic"), m["id"])
-        if unmapped:  # the rules may only know Zoom's (old) meeting name
-            team, unmapped = match_team(ctx.teams, zoom_topic, m["id"])
-        team = ctx.team_alias.get(team, team)
+        account, m["topic"] = account_slug(host, ctx.accounts), topic
         if unmapped:
             account = UNMAPPED_ACCOUNT
     start = format_utc(m["start_time"])

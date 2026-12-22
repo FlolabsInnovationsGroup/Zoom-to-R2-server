@@ -140,7 +140,7 @@ def recent_access(r2, limit: int = 50) -> tuple[list[dict], dict[str, str]]:
 
 # ---- sync lock (no delete: released by overwriting) -----------------------------------------------
 
-def take_lock(r2, who: str) -> str | None:
+def take_lock(r2, who: str, progress: dict | None = None) -> str | None:
     """Returns a token if this run may sync now, None if another sync holds a fresh lock."""
     from botocore.exceptions import ClientError
     try:
@@ -155,7 +155,7 @@ def take_lock(r2, who: str) -> str | None:
     token = uuid.uuid4().hex
     try:
         r2.write_if(LOCK_KEY, json.dumps({"running": True, "since": time.time(), "started": time.time(), "by": who,
-                                          "token": token, "progress": {"phase": "listing"}}).encode(), etag)
+                                          "token": token, "progress": progress or {"phase": "listing"}}).encode(), etag)
     except Conflict:
         return None
     return token
@@ -201,15 +201,23 @@ def team_renames(r2, fresh: bool = False) -> list[dict]:
     return rules
 
 
+def with_rename(rules: list[dict], rule: dict) -> list[dict]:
+    """The rules after one more rename. Earlier renames that led to the renamed team now lead to its new name, and
+    a team renamed back to its first name needs no rule, so looking up a team is always a single step."""
+    new = {"to_team": rule["to_team"], "to_name": rule["to_name"]}
+    out = [{**r, **new} if r["to_team"] == rule["from_team"] else r for r in rules if r["from_team"] != rule["from_team"]]
+    return [r for r in out if r["from_team"] != r["to_team"]] + [rule]
+
+
 def save_team_rename(r2, rule: dict) -> None:
-    """Add or replace the rule for rule["from_team"] (conditional write, retried on a clash)."""
+    """Add the rename to the rules in R2 (conditional write, retried on a clash)."""
     for _ in range(3):
         try:
             r = r2.s3.get_object(Bucket=r2.bucket, Key=RENAMES_KEY)
             etag, rules = r["ETag"], json.loads(r["Body"].read()).get("renames", [])
         except Exception:  # noqa: BLE001 - first rule
             etag, rules = None, []
-        rules = [x for x in rules if x["from_team"] != rule["from_team"]] + [rule]
+        rules = with_rename(rules, rule)
         try:
             r2.write_if(RENAMES_KEY, json.dumps({"renames": rules}, indent=1).encode(), etag)
             _rules_cache["at"] = 0.0
@@ -222,19 +230,10 @@ def save_team_rename(r2, rule: dict) -> None:
 def apply_team_renames(rules: list[dict]) -> None:
     """Old team names keep their access: a key allowed the old team is allowed the new one."""
     from . import access
-    access.TEAM_ALIASES.clear()
-    access.TEAM_ALIASES.update({r["to_team"]: r["from_team"] for r in rules})
-
-
-def rename_patterns(rules: list[dict]) -> list[tuple]:
-    """Topic renames for rename_topic(): the Zoom meeting name (any case, any spacing) -> the new name."""
-    import re
-    out = []
+    aliases: dict[str, set] = {}
     for r in rules:
-        words = [w for w in re.split(r"[\s_-]+", r.get("zoom_name") or r["from_team"]) if w]
-        if words and r.get("to_name"):
-            out.append((re.compile(r"[\s_-]*".join(re.escape(w) for w in words), re.I), r["to_name"]))
-    return out
+        aliases.setdefault(r["to_team"], set()).add(r["from_team"])
+    access.TEAM_ALIASES = aliases  # swapped in one step: requests on other threads never see it half built
 
 
 def lock_state(r2) -> dict:

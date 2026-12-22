@@ -380,3 +380,25 @@ def test_rename_team_copies_to_new_names_and_never_deletes(env, fake_zoom, bucke
     moved = json.loads((tmp_path / "rename-design.json").read_text())["moved"]
     assert {m["old"] for m in moved} >= old
     assert rename_team.rename_team("design-renamed", "design-renamed", tmp_path)["files_copied"] == 0  # rerun is safe
+
+
+def test_renaming_a_team_there_and_back_restores_every_name(env, fake_zoom, bucket, run_cli, monkeypatch, tmp_path):
+    import sqlite3
+    from zoom_archive import r2db, rename_team
+    monkeypatch.setenv("ZOOM_ARCHIVE_TMP", str(tmp_path / "r2db"))
+    monkeypatch.setattr(r2db, "_state", {})
+    three_users(fake_zoom)
+    assert run_cli("--mode", "backfill")[0] == 0
+
+    def archived():
+        c = sqlite3.connect(r2db.pull(rename_team.R2(rename_team.load_config()), "manifest", fresh=True))
+        return set(c.execute("SELECT team, topic, r2_key FROM files WHERE team IN ('design', 'product-design')"))
+
+    before = archived()
+    there = {"from_team": "design", "to_team": "product-design", "to_name": "Product Design", "zoom_name": "design"}
+    back = {"from_team": "product-design", "to_team": "design", "to_name": "Design", "zoom_name": "product-design"}
+    rename_team.rename_team("design", "product-design", rule=there)
+    assert {(t, n) for t, n, _ in archived()} == {("product-design", "Product Design Team")}
+    assert all("/product-design/" in k and "_product-design-team_" in k for _, _, k in archived())
+    got = rename_team.rename_team("product-design", "design", rule=back)
+    assert archived() == before and got["files_copied"] == 0  # the first copies are still there and used again

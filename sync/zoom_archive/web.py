@@ -266,18 +266,16 @@ def create_app(cfg: dict | None = None) -> Starlette:
             new_name = " ".join(str(form.get("new_name") or "").split())[:60]
             new = rt.team_slug(new_name)
             zoom_name = " ".join(str(form.get("zoom_name") or "").split())[:60] or old
-            if old not in known or not new or new == old:
-                return PlainTextResponse("Pick a team and give it a different new name.", 400)
-            if new in known and not any(x["from_team"] == old and x["to_team"] == new
-                                        for x in r2db.team_renames(rw, fresh=True)):
-                return PlainTextResponse(f"A team called {new} already exists. Pick another name.", 400)
+            why = rt.check_rename(old, new, known, await asyncio.to_thread(r2db.team_renames, rw, True))
+            if why:
+                return PlainTextResponse(why, 400)
+            if (await asyncio.to_thread(r2db.lock_state, rw)).get("running"):
+                return PlainTextResponse("busy", 409)  # before saving the rule: nothing half done
             rule = {"from_team": old, "to_team": new, "to_name": new_name, "zoom_name": zoom_name, "at": now_iso()}
             try:
                 await asyncio.to_thread(r2db.save_team_rename, rw, rule)
-                rules = r2db.team_renames(rw, fresh=True)
-                r2db.apply_team_renames(rules)
-                await asyncio.to_thread(rt.rename_team, old, new, None, time.time() + RENAME_SECONDS,
-                                        r2db.rename_patterns(rules))
+                r2db.apply_team_renames(await asyncio.to_thread(r2db.team_renames, rw, True))
+                await asyncio.to_thread(rt.rename_team, old, new, None, time.time() + RENAME_SECONDS, rule)
             except RuntimeError as e:
                 if "sync is running" in str(e):
                     return PlainTextResponse("busy", 409)
